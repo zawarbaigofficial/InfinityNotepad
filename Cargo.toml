@@ -1,0 +1,23 @@
+[package]
+name = "inkpad"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "advanced", "canvas", "wayland", "thread-pool"] }
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+
+# Optimise the software rasteriser for speed, everything else for size.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.iced_tiny_skia]
+opt-level = 3
+[profile.release.package.softbuffer]
+opt-level = 3

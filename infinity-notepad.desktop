@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=InfinityNotepad
+GenericName=Text and Code Editor
+Comment=Modern Wayland text and code editor with line numbers, syntax highlighting and themes
+Exec=InfinityNotepad %F
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;text/markdown;text/x-rust;text/x-python;text/x-csrc;text/x-chdr;text/x-c++src;application/json;application/xml;text/html;text/css;text/x-shellscript;text/x-java;text/x-go;text/x-sql;text/x-lua;text/x-ruby;text/x-php;application/x-yaml;application/toml;
+StartupNotify=true
+StartupWMClass=infinity-notepad

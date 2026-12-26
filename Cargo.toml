@@ -1,11 +1,21 @@
 [package]
-name = "inkpad"
-version = "0.1.0"
+name = "infinity-notepad"
+version = "0.2.0"
 edition = "2024"
+description = "InfinityNotepad - a modern Wayland text and code editor"
+license = "MIT"
+
+[[bin]]
+name = "InfinityNotepad"
+path = "src/main.rs"
 
 [dependencies]
+encoding_rs = "0.8"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "advanced", "canvas", "wayland", "thread-pool"] }
+libc = "0.2"
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 
 # Optimise the software rasteriser for speed, everything else for size.
 [profile.release]

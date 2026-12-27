@@ -259,7 +259,7 @@ impl App {
         let mut app = Self {
             buf: Buffer::default(),
             path: None,
-            skin: SKINS[0],
+            skin: crate::theme::initial_skin_from_env(),
             wrap: false,
             size: FONT_SIZE,
             cell: cell_width(FONT_SIZE),
@@ -302,7 +302,7 @@ impl App {
 
     fn title(&self) -> String {
         let name = self.path.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-        let mark = if self.buf.modified() { "• " } else { "" };
+        let mark = if self.buf.modified() { "✎ " } else { "" };
         format!("{mark}{} - {APP_NAME}", name.as_deref().unwrap_or("Untitled"))
     }
 
@@ -376,7 +376,11 @@ impl App {
     fn ask_path(&mut self, prompt: Prompt) -> Task<Msg> {
         self.input = match (&self.path, prompt) {
             (Some(p), Prompt::SaveAs(_)) => p.display().to_string(),
-            _ => std::env::current_dir().map_or_else(|_| String::new(), |d| format!("{}/", d.display())),
+            _ => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::new());
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                crate::theme::prompt_start_dir(&cwd, home.as_deref())
+            }
         };
         self.prompt = Some(prompt);
         self.overwrite = None;
@@ -1195,7 +1199,7 @@ impl App {
             .style(move |_| container::Style {
                 background: Some(skin.panel.into()),
                 text_color: Some(skin.text),
-                border: iced::border::rounded(6).color(skin.border).width(1.0),
+                border: iced::border::rounded(8).color(skin.border).width(1.0),
                 shadow: iced::Shadow {
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
                     offset: iced::Vector::new(0.0, 4.0),
@@ -1210,7 +1214,7 @@ impl App {
         let skin = self.skin;
         let input_style = move |_: &Theme, _: text_input::Status| text_input::Style {
             background: skin.bg.into(),
-            border: iced::border::rounded(4).color(skin.border).width(1.0),
+            border: iced::border::rounded(6).color(skin.border).width(1.0),
             icon: skin.accent,
             placeholder: skin.dim,
             value: skin.text,
@@ -1308,7 +1312,7 @@ impl App {
             text(format!("{zoom}%")).size(12).color(skin.dim),
             text(if self.buf.crlf { "Windows (CRLF)" } else { "Unix (LF)" }).size(12).color(skin.dim),
             text(self.buf.encoding.label()).size(12).color(skin.dim),
-            text(if self.buf.modified() { "● Modified" } else { "Saved" }).size(12).color(if self.buf.modified() { skin.accent } else { skin.dim }),
+            text(if self.buf.modified() { "✎ Modified" } else { "✓ Saved" }).size(12).color(if self.buf.modified() { skin.accent } else { skin.dim }),
         ]
         .spacing(16)
         .align_y(alignment::Vertical::Center);
@@ -1354,7 +1358,7 @@ impl App {
                     .size(13)
                     .style(move |_: &Theme, _: text_input::Status| text_input::Style {
                         background: skin.bg.into(),
-                        border: iced::border::rounded(4).color(skin.border).width(1.0),
+                        border: iced::border::rounded(6).color(skin.border).width(1.0),
                         icon: skin.accent,
                         placeholder: skin.dim,
                         value: skin.text,
@@ -1390,12 +1394,12 @@ impl App {
                 space::vertical().height(Length::Fixed(8.0)),
                 text("A modern text and code editor for Wayland desktops such as labwc on Ubuntu.").size(13).color(skin.text),
                 space::vertical().height(Length::Fixed(6.0)),
-                text("• Line numbers and word wrap").size(13).color(skin.text),
-                text("• Syntax highlighting for 20+ languages").size(13).color(skin.text),
-                text("• 11 dark and light colour themes").size(13).color(skin.text),
-                text("• Find, replace and go to line").size(13).color(skin.text),
-                text("• Unicode, IME and UTF-8/UTF-16/Windows-1252 support").size(13).color(skin.text),
-                text("• Auto-indent, smart tabs and safe atomic saves").size(13).color(skin.text),
+                text("✓ Line numbers and word wrap").size(13).color(skin.text),
+                text("✓ Syntax highlighting for 20+ languages").size(13).color(skin.text),
+                text(format!("✓ {} dark and light colour themes", SKINS.len())).size(13).color(skin.text),
+                text("✓ Find, replace and go to line").size(13).color(skin.text),
+                text("✓ Unicode, IME and UTF-8/UTF-16/Windows-1252 support").size(13).color(skin.text),
+                text("✓ Auto-indent, smart tabs and safe atomic saves").size(13).color(skin.text),
             ]
             .spacing(4)
             .into(),
@@ -1423,7 +1427,7 @@ impl App {
             .style(move |_| container::Style {
                 background: Some(skin.panel.into()),
                 text_color: Some(skin.text),
-                border: iced::border::rounded(10).color(skin.border).width(1.0),
+                border: iced::border::rounded(12).color(skin.border).width(1.0),
                 shadow: iced::Shadow {
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
                     offset: iced::Vector::new(0.0, 8.0),
@@ -1502,7 +1506,7 @@ fn flat_button(skin: Skin, active: bool, status: button::Status) -> button::Styl
     button::Style {
         background,
         text_color: if active { skin.bg } else { skin.text },
-        border: iced::border::rounded(4),
+        border: iced::border::rounded(6),
         shadow: iced::Shadow::default(),
         snap: true,
     }
@@ -1517,7 +1521,7 @@ fn accent_button(skin: Skin, status: button::Status) -> button::Style {
     button::Style {
         background,
         text_color: skin.bg,
-        border: iced::border::rounded(5),
+        border: iced::border::rounded(6),
         shadow: iced::Shadow::default(),
         snap: true,
     }

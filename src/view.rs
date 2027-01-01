@@ -34,6 +34,8 @@ pub fn cells(chars: &[char]) -> usize {
 pub struct Line {
     pub chars: Vec<char>,
     pub starts: Vec<usize>,
+    /// Cumulative display-cell offset of each char (length = chars.len() + 1).
+    pub widths: Vec<usize>,
 }
 
 impl Line {
@@ -118,7 +120,7 @@ impl App {
                     // Break after the last space if there is one, otherwise mid-word.
                     let brk = if space > start { space } else { i };
                     starts.push(brk);
-                    col = cells(&chars[brk..i]);
+                    col = chars[brk..i].iter().fold(0, |acc, &ch| acc + advance(ch, acc));
                 }
                 col += advance(c, col);
                 if c.is_whitespace() {
@@ -126,7 +128,12 @@ impl App {
                 }
             }
         }
-        Line { chars, starts }
+        let mut widths = Vec::with_capacity(chars.len() + 1);
+        widths.push(0);
+        for (i, &c) in chars.iter().enumerate() {
+            widths.push(widths[i] + advance(c, widths[i]));
+        }
+        Line { chars, starts, widths }
     }
 
     /// Cached visual layout of a logical line for the current document state.
@@ -204,7 +211,7 @@ impl App {
         let off = idx - self.buf.rope.line_to_char(l);
         let line = self.line(l);
         let row = line.starts.iter().rposition(|&s| s <= off).unwrap_or(0);
-        (l, row, cells(&line.chars[line.starts[row]..off]))
+        (l, row, line.widths[off] - line.widths[line.starts[row]])
     }
 
     /// Move `delta` visual rows from (line, row), clamped to the document.
@@ -407,8 +414,8 @@ impl canvas::Program<Msg> for Surface<'_> {
             let to = b.saturating_sub(base).clamp(s, e);
             let newline = last_row && a <= base + e && b > base + e;
             if a < b && (from < to || newline) {
-                let start = cells(&line.chars[s..from]).max(app.left);
-                let end = (cells(&line.chars[s..to]) + usize::from(newline)).min(app.left + cols);
+                let start = (line.widths[from] - line.widths[s]).max(app.left);
+                let end = (line.widths[to] - line.widths[s] + usize::from(newline)).min(app.left + cols);
                 if end > start {
                     fill(&mut f, x0 + (start - app.left) as f32 * cw, y, (end - start) as f32 * cw, lh, skin.sel);
                 }

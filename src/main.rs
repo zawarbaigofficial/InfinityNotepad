@@ -36,6 +36,8 @@ enum Pending {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prompt {
+    Open,
+    SaveAs(Option<Pending>),
     Unsaved(Pending),
 }
 
@@ -86,6 +88,9 @@ enum Msg {
     Ime(input_method::Event),
     Click(Point),
     Drag(Point),
+    /// Right-click on the editor: (surface-relative, absolute) points.
+    ContextMenu(Point, Point),
+    ContextClose,
     Scroll(f32, f32),
     ZoomBy(f32),
     Resized(Size),
@@ -95,6 +100,7 @@ enum Msg {
     MenuClose,
     DialogClose,
     Paste(Option<String>),
+    PathInput(String),
     OpenPicked(Option<PathBuf>),
     SavePicked(Option<PathBuf>, Option<Pending>),
     FindInput(String),
@@ -168,8 +174,12 @@ struct App {
     wheel: (f32, f32),
     mods: Modifiers,
     prompt: Option<Prompt>,
+    input: String,
+    overwrite: Option<PathBuf>,
     notice: String,
     menu: Option<Menu>,
+    /// Open right-click context menu, at this absolute window point.
+    context: Option<Point>,
     panel: Panel,
     needle: String,
     replace: String,
@@ -243,12 +253,54 @@ fn unfocus() -> Task<Msg> {
     iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus())
 }
 
+/// Copy via wl-copy (persists after exit) plus iced's own clipboard.
+fn clipboard_write(text: String) -> Task<Msg> {
+    let payload = text.clone();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    });
+    clipboard::write(text)
+}
+
+/// Fallback paste source when iced returns nothing (e.g. selection owned by
+/// wl-copy / clipboard manager). Local and fast; bounded by process exit.
+fn wl_paste_read() -> Option<String> {
+    let out = std::process::Command::new("wl-paste")
+        .arg("--no-newline")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn expand(input: &str) -> PathBuf {
+    let input = input.trim();
+    match (input.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(input),
+    }
+}
+
 impl App {
     fn new() -> Self {
         let mut app = Self {
             buf: Buffer::default(),
             path: None,
-            skin: SKINS[0],
+            skin: crate::theme::initial_skin_from_env(),
             wrap: false,
             size: FONT_SIZE,
             cell: cell_width(FONT_SIZE),
@@ -259,8 +311,11 @@ impl App {
             wheel: (0.0, 0.0),
             mods: Modifiers::default(),
             prompt: None,
+            input: String::new(),
+            overwrite: None,
             notice: String::new(),
             menu: None,
+            context: None,
             panel: Panel::None,
             needle: String::new(),
             replace: String::new(),
@@ -289,16 +344,17 @@ impl App {
 
     fn title(&self) -> String {
         let name = self.path.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-        let mark = if self.buf.modified() { "• " } else { "" };
+        let mark = if self.buf.modified() { "✎ " } else { "" };
         format!("{mark}{} - {APP_NAME}", name.as_deref().unwrap_or("Untitled"))
     }
 
     fn editor_focused(&self) -> bool {
-        self.prompt.is_none() && self.panel == Panel::None && self.menu.is_none() && self.dialog.is_none()
+        self.prompt.is_none() && self.panel == Panel::None && self.menu.is_none()
+            && self.context.is_none() && self.dialog.is_none()
     }
 
     fn editor_active(&self) -> bool {
-        self.prompt.is_none() && self.menu.is_none() && self.dialog.is_none()
+        self.prompt.is_none() && self.menu.is_none() && self.context.is_none() && self.dialog.is_none()
     }
 
     fn language(&self) -> Language {
@@ -383,6 +439,22 @@ impl App {
         )
     }
 
+    fn ask_path(&mut self, prompt: Prompt) -> Task<Msg> {
+        self.input = match (&self.path, prompt) {
+            (Some(p), Prompt::SaveAs(_)) => p.display().to_string(),
+            _ => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::new());
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                crate::theme::prompt_start_dir(&cwd, home.as_deref())
+            }
+        };
+        self.prompt = Some(prompt);
+        self.overwrite = None;
+        self.preedit.clear();
+        self.notice.clear();
+        Task::batch([operation::focus("path"), operation::select_all("path")])
+    }
+
     fn guard(&mut self, next: Pending) -> Task<Msg> {
         if self.buf.modified() {
             self.prompt = Some(Prompt::Unsaved(next));
@@ -405,15 +477,37 @@ impl App {
     }
 
     fn submit(&mut self) -> Task<Msg> {
-        if let Some(Prompt::Unsaved(next)) = self.prompt {
-            match self.path.clone() {
+        match self.prompt {
+            Some(Prompt::Open) => {
+                if self.load(expand(&self.input)) {
+                    self.prompt = None;
+                    return unfocus();
+                }
+            }
+            Some(Prompt::SaveAs(next)) => {
+                let path = expand(&self.input);
+                if path.as_os_str().is_empty() {
+                    self.notice = "Enter a file path".into();
+                } else if path.exists() && self.path.as_ref() != Some(&path) && self.overwrite.as_ref() != Some(&path) {
+                    self.notice = "File exists. Press Enter again to overwrite.".into();
+                    self.overwrite = Some(path);
+                } else if self.save(path) {
+                    self.prompt = None;
+                    if let Some(next) = next {
+                        return self.proceed(next);
+                    }
+                    return unfocus();
+                }
+            }
+            Some(Prompt::Unsaved(next)) => match self.path.clone() {
                 Some(path) => {
                     if self.save(path) {
                         return self.proceed(next);
                     }
                 }
-                None => return self.save_dialog(Some(next)),
-            }
+                None => return self.ask_path(Prompt::SaveAs(Some(next))),
+            },
+            None => {}
         }
         Task::none()
     }
@@ -519,14 +613,16 @@ impl App {
             Command::Copy => {
                 let selection = self.buf.selected();
                 if !selection.is_empty() {
-                    return clipboard::write(selection);
+                    self.notice = "Copied".into();
+                    return clipboard_write(selection);
                 }
             }
             Command::Cut => {
                 let selection = self.buf.selected();
                 if !selection.is_empty() {
                     self.edit(|b| b.insert(""));
-                    return clipboard::write(selection);
+                    self.notice = "Cut".into();
+                    return clipboard_write(selection);
                 }
             }
             Command::Paste => return clipboard::read().map(Msg::Paste),
@@ -645,6 +741,31 @@ impl App {
                 return task;
             }
             Msg::Click(_) | Msg::Drag(_) => {}
+            Msg::ContextMenu(rel, abs) if self.prompt.is_none() && self.dialog.is_none() => {
+                self.menu = None;
+                let idx = self.hit(rel);
+                let (a, b) = self.buf.selection();
+                // Windows behaviour: right-click inside the selection keeps
+                // it (so Copy acts on it); outside moves the cursor there.
+                if !(a < b && a <= idx && idx <= b) {
+                    self.buf.cursor = idx;
+                    self.buf.anchor = idx;
+                }
+                self.goal = None;
+                self.preedit.clear();
+                // Clamp the ~252x260 menu inside the window (area = canvas).
+                self.context = Some(Point::new(
+                    abs.x.min((self.area.width - 256.0).max(0.0)),
+                    abs.y.min((self.area.height - 200.0).max(0.0)),
+                ));
+                self.reveal();
+                if self.panel != Panel::None {
+                    self.panel = Panel::None;
+                    return unfocus();
+                }
+            }
+            Msg::ContextMenu(..) => {}
+            Msg::ContextClose => self.context = None,
             Msg::Scroll(x, y) => {
                 // Accumulate fractions for smooth touchpads.
                 let (x, y) = (self.wheel.0 + x, self.wheel.1 + y);
@@ -662,6 +783,7 @@ impl App {
             }
             Msg::Do(command) => {
                 self.menu = None;
+                self.context = None;
                 return self.command(command);
             }
             Msg::Pick(pick) => {
@@ -676,22 +798,32 @@ impl App {
             }
             Msg::MenuToggle(menu) => {
                 if self.dialog.is_none() {
+                    self.context = None;
                     self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
                     self.preedit.clear();
                 }
             }
             Msg::MenuClose => self.menu = None,
             Msg::DialogClose => self.dialog = None,
-            Msg::Paste(Some(s)) if self.prompt.is_none() && self.menu.is_none() && self.dialog.is_none() => {
+            Msg::Paste(text)
+                if self.prompt.is_none() && self.menu.is_none()
+                    && self.context.is_none() && self.dialog.is_none() =>
+            {
+                let Some(s) = text.filter(|s| !s.is_empty()).or_else(wl_paste_read) else {
+                    self.notice = "Clipboard is empty".into();
+                    return Task::none();
+                };
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
                 let had_panel = self.panel != Panel::None;
                 self.panel = Panel::None;
                 self.edit(|b| b.insert(&s));
+                self.notice = "Pasted".into();
                 if had_panel {
                     return unfocus();
                 }
             }
             Msg::Paste(_) => {}
+            Msg::PathInput(s) => self.input = s,
             Msg::OpenPicked(path) => {
                 if let Some(path) = path {
                     self.load(path);
@@ -722,6 +854,9 @@ impl App {
         let ctrl = self.mods.control() && !self.mods.alt();
         let shift = self.mods.shift();
         if key == Key::Named(Named::Escape) {
+            if self.context.take().is_some() {
+                return Task::none();
+            }
             if self.dialog.take().is_some() {
                 return Task::none();
             }
@@ -751,6 +886,8 @@ impl App {
             self.menu = None;
             return Task::none();
         }
+        // Any other key dismisses the context menu, then is processed.
+        self.context = None;
         if !self.preedit.is_empty() {
             // The input method owns the keyboard while composing.
             return Task::none();
@@ -1147,9 +1284,36 @@ impl App {
     }
 
     fn menu_dropdown(&self, menu: Menu) -> Element<'_, Msg> {
+        self.dropdown(self.entries(menu))
+    }
+
+    fn context_entries(&self) -> Vec<MenuRow> {
+        let has_sel = !self.buf.selected().is_empty();
+        let item = |label: &str, hint: &'static str, command: Command, enabled: bool| {
+            MenuRow::Item(Entry {
+                label: label.to_string(),
+                hint,
+                action: enabled.then_some(Msg::Do(command)),
+                checked: false,
+            })
+        };
+        vec![
+            item("Undo", "Ctrl+Z", Command::Undo, self.buf.can_undo()),
+            item("Redo", "Ctrl+Y", Command::Redo, self.buf.can_redo()),
+            MenuRow::Separator,
+            item("Cut", "Ctrl+X", Command::Cut, has_sel),
+            item("Copy", "Ctrl+C", Command::Copy, has_sel),
+            item("Paste", "Ctrl+V", Command::Paste, true),
+            item("Delete", "Del", Command::Delete, has_sel),
+            MenuRow::Separator,
+            item("Select All", "Ctrl+A", Command::SelectAll, true),
+        ]
+    }
+
+    fn dropdown(&self, rows: Vec<MenuRow>) -> Element<'_, Msg> {
         let skin = self.skin;
         let mut col = column![].spacing(1).padding(2);
-        for row in self.entries(menu) {
+        for row in rows {
             match row {
                 MenuRow::Separator => {
                     col = col.push(
@@ -1163,10 +1327,11 @@ impl App {
                     );
                 }
                 MenuRow::Item(entry) => {
+                    let enabled = entry.action.is_some();
                     let check = if entry.checked { "✓" } else { "" };
                     let content = row![
                         text(check).size(12).width(Length::Fixed(16.0)).color(skin.accent),
-                        text(entry.label).size(13).color(skin.text),
+                        text(entry.label).size(13).color(if enabled { skin.text } else { skin.dim }),
                         space::horizontal(),
                         text(entry.hint).size(11).color(skin.dim),
                     ]
@@ -1175,7 +1340,19 @@ impl App {
                     let mut btn = button(content)
                         .width(Length::Fill)
                         .padding([6, 8])
-                        .style(button_style(skin, false));
+                        .style(move |_: &Theme, status| {
+                            if enabled {
+                                flat_button(skin, false, status)
+                            } else {
+                                button::Style {
+                                    background: None,
+                                    text_color: skin.dim,
+                                    border: iced::border::rounded(6),
+                                    shadow: iced::Shadow::default(),
+                                    snap: true,
+                                }
+                            }
+                        });
                     if let Some(action) = entry.action {
                         btn = btn.on_press(action);
                     }
@@ -1189,7 +1366,7 @@ impl App {
             .style(move |_| container::Style {
                 background: Some(skin.panel.into()),
                 text_color: Some(skin.text),
-                border: iced::border::rounded(6).color(skin.border).width(1.0),
+                border: iced::border::rounded(8).color(skin.border).width(1.0),
                 shadow: iced::Shadow {
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
                     offset: iced::Vector::new(0.0, 2.0),
@@ -1204,7 +1381,7 @@ impl App {
         let skin = self.skin;
         let input_style = move |_: &Theme, _: text_input::Status| text_input::Style {
             background: skin.bg.into(),
-            border: iced::border::rounded(4).color(skin.border).width(1.0),
+            border: iced::border::rounded(6).color(skin.border).width(1.0),
             icon: skin.accent,
             placeholder: skin.dim,
             value: skin.text,
@@ -1302,7 +1479,7 @@ impl App {
             text(format!("{zoom}%")).size(12).color(skin.dim),
             text(if self.buf.crlf { "Windows (CRLF)" } else { "Unix (LF)" }).size(12).color(skin.dim),
             text(self.buf.encoding.label()).size(12).color(skin.dim),
-            text(if self.buf.modified() { "● Modified" } else { "Saved" }).size(12).color(if self.buf.modified() { skin.accent } else { skin.dim }),
+            text(if self.buf.modified() { "✎ Modified" } else { "✓ Saved" }).size(12).color(if self.buf.modified() { skin.accent } else { skin.dim }),
         ]
         .spacing(16)
         .align_y(alignment::Vertical::Center);
@@ -1318,7 +1495,7 @@ impl App {
     }
 
     fn prompt_bar(&self) -> Option<Element<'_, Msg>> {
-        let _prompt = self.prompt?;
+        let prompt = self.prompt?;
         let skin = self.skin;
         let btn = move |label: &'static str, command: Command, primary: bool| {
             button(text(label).size(12).color(if primary { skin.bg } else { skin.text }))
@@ -1328,16 +1505,39 @@ impl App {
                     if primary { accent_button(skin, status) } else { flat_button(skin, false, status) }
                 })
         };
-        let body: Element<'_, Msg> = row![
-            text("Save changes to this document?").size(14).color(skin.text),
-            space::horizontal(),
-            btn("Save", Command::Submit, true),
-            btn("Discard", Command::Discard, false),
-            btn("Cancel", Command::Cancel, false),
-        ]
-        .spacing(8)
-        .align_y(alignment::Vertical::Center)
-        .into();
+        let body: Element<'_, Msg> = match prompt {
+            Prompt::Unsaved(_) => row![
+                text("Save changes to this document?").size(14).color(skin.text),
+                space::horizontal(),
+                btn("Save", Command::Submit, true),
+                btn("Discard", Command::Discard, false),
+                btn("Cancel", Command::Cancel, false),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center)
+            .into(),
+            _ => row![
+                text(if matches!(prompt, Prompt::Open) { "Open file:" } else { "Save as:" }).size(14).color(skin.text),
+                text_input("/path/to/file", &self.input)
+                    .id("path")
+                    .on_input(Msg::PathInput)
+                    .on_submit(Msg::Do(Command::Submit))
+                    .size(13)
+                    .style(move |_: &Theme, _: text_input::Status| text_input::Style {
+                        background: skin.bg.into(),
+                        border: iced::border::rounded(6).color(skin.border).width(1.0),
+                        icon: skin.accent,
+                        placeholder: skin.dim,
+                        value: skin.text,
+                        selection: skin.sel,
+                    }),
+                btn("OK", Command::Submit, true),
+                btn("Cancel", Command::Cancel, false),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center)
+            .into(),
+        };
         Some(
             container(body)
                 .padding([7, 10])
@@ -1361,12 +1561,12 @@ impl App {
                 space::vertical().height(Length::Fixed(8.0)),
                 text("A modern text and code editor for Wayland desktops such as labwc on Ubuntu.").size(13).color(skin.text),
                 space::vertical().height(Length::Fixed(6.0)),
-                text("• Line numbers and word wrap").size(13).color(skin.text),
-                text("• Syntax highlighting for 20+ languages").size(13).color(skin.text),
-                text("• 11 dark and light colour themes").size(13).color(skin.text),
-                text("• Find, replace and go to line").size(13).color(skin.text),
-                text("• Unicode, IME and UTF-8/UTF-16/Windows-1252 support").size(13).color(skin.text),
-                text("• Auto-indent, smart tabs and safe atomic saves").size(13).color(skin.text),
+                text("✓ Line numbers and word wrap").size(13).color(skin.text),
+                text("✓ Syntax highlighting for 20+ languages").size(13).color(skin.text),
+                text(format!("✓ {} dark and light colour themes", SKINS.len())).size(13).color(skin.text),
+                text("✓ Find, replace and go to line").size(13).color(skin.text),
+                text("✓ Unicode, IME and UTF-8/UTF-16/Windows-1252 support").size(13).color(skin.text),
+                text("✓ Auto-indent, smart tabs and safe atomic saves").size(13).color(skin.text),
             ]
             .spacing(4)
             .into(),
@@ -1394,7 +1594,7 @@ impl App {
             .style(move |_| container::Style {
                 background: Some(skin.panel.into()),
                 text_color: Some(skin.text),
-                border: iced::border::rounded(10).color(skin.border).width(1.0),
+                border: iced::border::rounded(12).color(skin.border).width(1.0),
                 shadow: iced::Shadow {
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
                     offset: iced::Vector::new(0.0, 8.0),
@@ -1448,6 +1648,18 @@ impl App {
                 .align_y(alignment::Vertical::Top);
             layers.push(positioned.into());
         }
+        if let Some(pos) = self.context {
+            let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill))
+                .on_press(Msg::ContextClose);
+            layers.push(backdrop.into());
+            let positioned = container(opaque(self.dropdown(self.context_entries())))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding { top: pos.y, left: pos.x, bottom: 0.0, right: 0.0 })
+                .align_x(alignment::Horizontal::Left)
+                .align_y(alignment::Vertical::Top);
+            layers.push(positioned.into());
+        }
         if let Some(dialog) = self.dialog {
             let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill))
                 .on_press(Msg::DialogClose);
@@ -1473,7 +1685,7 @@ fn flat_button(skin: Skin, active: bool, status: button::Status) -> button::Styl
     button::Style {
         background,
         text_color: if active { skin.bg } else { skin.text },
-        border: iced::border::rounded(4),
+        border: iced::border::rounded(6),
         shadow: iced::Shadow::default(),
         snap: true,
     }
@@ -1488,7 +1700,7 @@ fn accent_button(skin: Skin, status: button::Status) -> button::Style {
     button::Style {
         background,
         text_color: skin.bg,
-        border: iced::border::rounded(5),
+        border: iced::border::rounded(6),
         shadow: iced::Shadow::default(),
         snap: true,
     }

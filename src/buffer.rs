@@ -194,6 +194,14 @@ impl Buffer {
         self.rope.slice(a..b).to_string()
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     fn note_changed(&mut self, at: usize) {
         let len = self.rope.len_chars();
         self.changed_line = if len == 0 { 0 } else { self.rope.char_to_line(at.min(len - 1)) };

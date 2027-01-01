@@ -345,6 +345,14 @@ impl canvas::Program<Msg> for Surface<'_> {
                 state.dragging = false;
                 None
             }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let p = cursor.position_in(bounds)?;
+                state.dragging = false;
+                Some(Action::publish(Msg::ContextMenu(
+                    p,
+                    cursor.position().unwrap_or(p),
+                )))
+            }
             Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
                 let p = cursor.position()?;
                 Some(Action::publish(Msg::Drag(Point::new(p.x - bounds.x, p.y - bounds.y))))

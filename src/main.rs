@@ -36,8 +36,6 @@ enum Pending {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prompt {
-    Open,
-    SaveAs(Option<Pending>),
     Unsaved(Pending),
 }
 
@@ -97,7 +95,8 @@ enum Msg {
     MenuClose,
     DialogClose,
     Paste(Option<String>),
-    PathInput(String),
+    OpenPicked(Option<PathBuf>),
+    SavePicked(Option<PathBuf>, Option<Pending>),
     FindInput(String),
     ReplaceInput(String),
     GotoInput(String),
@@ -169,8 +168,6 @@ struct App {
     wheel: (f32, f32),
     mods: Modifiers,
     prompt: Option<Prompt>,
-    input: String,
-    overwrite: Option<PathBuf>,
     notice: String,
     menu: Option<Menu>,
     panel: Panel,
@@ -202,14 +199,6 @@ fn cell_width(size: f32) -> f32 {
         wrapping: iced::widget::text::Wrapping::None,
     });
     sample.min_bounds().width / 20.0
-}
-
-fn expand(input: &str) -> PathBuf {
-    let input = input.trim();
-    match (input.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest),
-        _ => PathBuf::from(input),
-    }
 }
 
 /// Write through a temporary file so a failed save never truncates the original.
@@ -270,8 +259,6 @@ impl App {
             wheel: (0.0, 0.0),
             mods: Modifiers::default(),
             prompt: None,
-            input: String::new(),
-            overwrite: None,
             notice: String::new(),
             menu: None,
             panel: Panel::None,
@@ -373,16 +360,27 @@ impl App {
         }
     }
 
-    fn ask_path(&mut self, prompt: Prompt) -> Task<Msg> {
-        self.input = match (&self.path, prompt) {
-            (Some(p), Prompt::SaveAs(_)) => p.display().to_string(),
-            _ => std::env::current_dir().map_or_else(|_| String::new(), |d| format!("{}/", d.display())),
-        };
-        self.prompt = Some(prompt);
-        self.overwrite = None;
-        self.preedit.clear();
-        self.notice.clear();
-        Task::batch([operation::focus("path"), operation::select_all("path")])
+    fn open_dialog(&mut self) -> Task<Msg> {
+        Task::perform(
+            async { rfd::AsyncFileDialog::new().pick_file().await.map(|handle| handle.path().to_path_buf()) },
+            Msg::OpenPicked,
+        )
+    }
+
+    fn save_dialog(&mut self, pending: Option<Pending>) -> Task<Msg> {
+        let suggested = self.path.clone();
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new();
+                if let Some(path) = suggested {
+                    if let Some(name) = path.file_name() {
+                        dialog = dialog.set_file_name(name.to_string_lossy().into_owned());
+                    }
+                }
+                dialog.save_file().await.map(|handle| handle.path().to_path_buf())
+            },
+            move |result| Msg::SavePicked(result, pending),
+        )
     }
 
     fn guard(&mut self, next: Pending) -> Task<Msg> {
@@ -397,46 +395,25 @@ impl App {
     fn proceed(&mut self, next: Pending) -> Task<Msg> {
         self.prompt = None;
         match next {
-            Pending::New => self.set_document(Buffer::default(), None),
-            Pending::Open => return self.ask_path(Prompt::Open),
-            Pending::Quit => return iced::exit(),
+            Pending::New => {
+                self.set_document(Buffer::default(), None);
+                unfocus()
+            }
+            Pending::Open => self.open_dialog(),
+            Pending::Quit => iced::exit(),
         }
-        unfocus()
     }
 
     fn submit(&mut self) -> Task<Msg> {
-        match self.prompt {
-            Some(Prompt::Open) => {
-                if self.load(expand(&self.input)) {
-                    self.prompt = None;
-                    return unfocus();
-                }
-            }
-            Some(Prompt::SaveAs(next)) => {
-                let path = expand(&self.input);
-                if path.as_os_str().is_empty() {
-                    self.notice = "Enter a file path".into();
-                } else if path.exists() && self.path.as_ref() != Some(&path) && self.overwrite.as_ref() != Some(&path) {
-                    self.notice = "File exists. Press Enter again to overwrite.".into();
-                    self.overwrite = Some(path);
-                } else if self.save(path) {
-                    self.prompt = None;
-                    if let Some(next) = next {
-                        return self.proceed(next);
-                    }
-                    return unfocus();
-                }
-            }
-            // "Save" button of the unsaved-changes bar.
-            Some(Prompt::Unsaved(next)) => match self.path.clone() {
+        if let Some(Prompt::Unsaved(next)) = self.prompt {
+            match self.path.clone() {
                 Some(path) => {
                     if self.save(path) {
                         return self.proceed(next);
                     }
                 }
-                None => return self.ask_path(Prompt::SaveAs(Some(next))),
-            },
-            None => {}
+                None => return self.save_dialog(Some(next)),
+            }
         }
         Task::none()
     }
@@ -534,9 +511,9 @@ impl App {
                 Some(path) => {
                     self.save(path);
                 }
-                None => return self.ask_path(Prompt::SaveAs(None)),
+                None => return self.save_dialog(None),
             },
-            Command::SaveAs => return self.ask_path(Prompt::SaveAs(None)),
+            Command::SaveAs => return self.save_dialog(None),
             Command::Undo => self.edit(Buffer::undo),
             Command::Redo => self.edit(Buffer::redo),
             Command::Copy => {
@@ -715,7 +692,24 @@ impl App {
                 }
             }
             Msg::Paste(_) => {}
-            Msg::PathInput(s) => self.input = s,
+            Msg::OpenPicked(path) => {
+                if let Some(path) = path {
+                    self.load(path);
+                } else {
+                    self.notice = "Open cancelled".into();
+                }
+            }
+            Msg::SavePicked(path, pending) => {
+                if let Some(path) = path {
+                    if self.save(path) {
+                        if let Some(next) = pending {
+                            return self.proceed(next);
+                        }
+                    }
+                } else {
+                    self.notice = "Save cancelled".into();
+                }
+            }
             Msg::FindInput(s) => self.needle = s,
             Msg::ReplaceInput(s) => self.replace = s,
             Msg::GotoInput(s) => self.goto = s,
@@ -1102,7 +1096,7 @@ impl App {
             .padding([2, 4])
             .width(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(skin.gutter_bg.into()),
+                background: Some(skin.panel.into()),
                 text_color: Some(skin.text),
                 ..Default::default()
             })
@@ -1197,9 +1191,9 @@ impl App {
                 text_color: Some(skin.text),
                 border: iced::border::rounded(6).color(skin.border).width(1.0),
                 shadow: iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                    offset: iced::Vector::new(0.0, 4.0),
-                    blur_radius: 12.0,
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 4.0,
                 },
                 ..Default::default()
             })
@@ -1324,7 +1318,7 @@ impl App {
     }
 
     fn prompt_bar(&self) -> Option<Element<'_, Msg>> {
-        let prompt = self.prompt?;
+        let _prompt = self.prompt?;
         let skin = self.skin;
         let btn = move |label: &'static str, command: Command, primary: bool| {
             button(text(label).size(12).color(if primary { skin.bg } else { skin.text }))
@@ -1334,39 +1328,16 @@ impl App {
                     if primary { accent_button(skin, status) } else { flat_button(skin, false, status) }
                 })
         };
-        let body: Element<'_, Msg> = match prompt {
-            Prompt::Unsaved(_) => row![
-                text("Save changes to this document?").size(14).color(skin.text),
-                space::horizontal(),
-                btn("Save", Command::Submit, true),
-                btn("Discard", Command::Discard, false),
-                btn("Cancel", Command::Cancel, false),
-            ]
-            .spacing(8)
-            .align_y(alignment::Vertical::Center)
-            .into(),
-            _ => row![
-                text(if matches!(prompt, Prompt::Open) { "Open file:" } else { "Save as:" }).size(14).color(skin.text),
-                text_input("/path/to/file", &self.input)
-                    .id("path")
-                    .on_input(Msg::PathInput)
-                    .on_submit(Msg::Do(Command::Submit))
-                    .size(13)
-                    .style(move |_: &Theme, _: text_input::Status| text_input::Style {
-                        background: skin.bg.into(),
-                        border: iced::border::rounded(4).color(skin.border).width(1.0),
-                        icon: skin.accent,
-                        placeholder: skin.dim,
-                        value: skin.text,
-                        selection: skin.sel,
-                    }),
-                btn("OK", Command::Submit, true),
-                btn("Cancel", Command::Cancel, false),
-            ]
-            .spacing(8)
-            .align_y(alignment::Vertical::Center)
-            .into(),
-        };
+        let body: Element<'_, Msg> = row![
+            text("Save changes to this document?").size(14).color(skin.text),
+            space::horizontal(),
+            btn("Save", Command::Submit, true),
+            btn("Discard", Command::Discard, false),
+            btn("Cancel", Command::Cancel, false),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center)
+        .into();
         Some(
             container(body)
                 .padding([7, 10])

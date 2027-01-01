@@ -13,6 +13,7 @@ path = "src/main.rs"
 encoding_rs = "0.8"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "advanced", "canvas", "wayland", "thread-pool"] }
 libc = "0.2"
+rfd = "0.18"
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"

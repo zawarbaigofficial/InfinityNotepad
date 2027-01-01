@@ -88,6 +88,9 @@ enum Msg {
     Ime(input_method::Event),
     Click(Point),
     Drag(Point),
+    /// Right-click on the editor: (surface-relative, absolute) points.
+    ContextMenu(Point, Point),
+    ContextClose,
     Scroll(f32, f32),
     ZoomBy(f32),
     Resized(Size),
@@ -173,6 +176,8 @@ struct App {
     overwrite: Option<PathBuf>,
     notice: String,
     menu: Option<Menu>,
+    /// Open right-click context menu, at this absolute window point.
+    context: Option<Point>,
     panel: Panel,
     needle: String,
     replace: String,
@@ -254,6 +259,40 @@ fn unfocus() -> Task<Msg> {
     iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus())
 }
 
+/// Copy via wl-copy (persists after exit) plus iced's own clipboard.
+fn clipboard_write(text: String) -> Task<Msg> {
+    let payload = text.clone();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    });
+    clipboard::write(text)
+}
+
+/// Fallback paste source when iced returns nothing (e.g. selection owned by
+/// wl-copy / clipboard manager). Local and fast; bounded by process exit.
+fn wl_paste_read() -> Option<String> {
+    let out = std::process::Command::new("wl-paste")
+        .arg("--no-newline")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 impl App {
     fn new() -> Self {
         let mut app = Self {
@@ -274,6 +313,7 @@ impl App {
             overwrite: None,
             notice: String::new(),
             menu: None,
+            context: None,
             panel: Panel::None,
             needle: String::new(),
             replace: String::new(),
@@ -307,11 +347,12 @@ impl App {
     }
 
     fn editor_focused(&self) -> bool {
-        self.prompt.is_none() && self.panel == Panel::None && self.menu.is_none() && self.dialog.is_none()
+        self.prompt.is_none() && self.panel == Panel::None && self.menu.is_none()
+            && self.context.is_none() && self.dialog.is_none()
     }
 
     fn editor_active(&self) -> bool {
-        self.prompt.is_none() && self.menu.is_none() && self.dialog.is_none()
+        self.prompt.is_none() && self.menu.is_none() && self.context.is_none() && self.dialog.is_none()
     }
 
     fn language(&self) -> Language {
@@ -546,14 +587,16 @@ impl App {
             Command::Copy => {
                 let selection = self.buf.selected();
                 if !selection.is_empty() {
-                    return clipboard::write(selection);
+                    self.notice = "Copied".into();
+                    return clipboard_write(selection);
                 }
             }
             Command::Cut => {
                 let selection = self.buf.selected();
                 if !selection.is_empty() {
                     self.edit(|b| b.insert(""));
-                    return clipboard::write(selection);
+                    self.notice = "Cut".into();
+                    return clipboard_write(selection);
                 }
             }
             Command::Paste => return clipboard::read().map(Msg::Paste),
@@ -672,6 +715,31 @@ impl App {
                 return task;
             }
             Msg::Click(_) | Msg::Drag(_) => {}
+            Msg::ContextMenu(rel, abs) if self.prompt.is_none() && self.dialog.is_none() => {
+                self.menu = None;
+                let idx = self.hit(rel);
+                let (a, b) = self.buf.selection();
+                // Windows behaviour: right-click inside the selection keeps
+                // it (so Copy acts on it); outside moves the cursor there.
+                if !(a < b && a <= idx && idx <= b) {
+                    self.buf.cursor = idx;
+                    self.buf.anchor = idx;
+                }
+                self.goal = None;
+                self.preedit.clear();
+                // Clamp the ~252x260 menu inside the window (area = canvas).
+                self.context = Some(Point::new(
+                    abs.x.min((self.area.width - 256.0).max(0.0)),
+                    abs.y.min((self.area.height - 200.0).max(0.0)),
+                ));
+                self.reveal();
+                if self.panel != Panel::None {
+                    self.panel = Panel::None;
+                    return unfocus();
+                }
+            }
+            Msg::ContextMenu(..) => {}
+            Msg::ContextClose => self.context = None,
             Msg::Scroll(x, y) => {
                 // Accumulate fractions for smooth touchpads.
                 let (x, y) = (self.wheel.0 + x, self.wheel.1 + y);
@@ -689,6 +757,7 @@ impl App {
             }
             Msg::Do(command) => {
                 self.menu = None;
+                self.context = None;
                 return self.command(command);
             }
             Msg::Pick(pick) => {
@@ -703,17 +772,26 @@ impl App {
             }
             Msg::MenuToggle(menu) => {
                 if self.dialog.is_none() {
+                    self.context = None;
                     self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
                     self.preedit.clear();
                 }
             }
             Msg::MenuClose => self.menu = None,
             Msg::DialogClose => self.dialog = None,
-            Msg::Paste(Some(s)) if self.prompt.is_none() && self.menu.is_none() && self.dialog.is_none() => {
+            Msg::Paste(text)
+                if self.prompt.is_none() && self.menu.is_none()
+                    && self.context.is_none() && self.dialog.is_none() =>
+            {
+                let Some(s) = text.filter(|s| !s.is_empty()).or_else(wl_paste_read) else {
+                    self.notice = "Clipboard is empty".into();
+                    return Task::none();
+                };
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
                 let had_panel = self.panel != Panel::None;
                 self.panel = Panel::None;
                 self.edit(|b| b.insert(&s));
+                self.notice = "Pasted".into();
                 if had_panel {
                     return unfocus();
                 }
@@ -732,6 +810,9 @@ impl App {
         let ctrl = self.mods.control() && !self.mods.alt();
         let shift = self.mods.shift();
         if key == Key::Named(Named::Escape) {
+            if self.context.take().is_some() {
+                return Task::none();
+            }
             if self.dialog.take().is_some() {
                 return Task::none();
             }
@@ -761,6 +842,8 @@ impl App {
             self.menu = None;
             return Task::none();
         }
+        // Any other key dismisses the context menu, then is processed.
+        self.context = None;
         if !self.preedit.is_empty() {
             // The input method owns the keyboard while composing.
             return Task::none();
@@ -1157,9 +1240,36 @@ impl App {
     }
 
     fn menu_dropdown(&self, menu: Menu) -> Element<'_, Msg> {
+        self.dropdown(self.entries(menu))
+    }
+
+    fn context_entries(&self) -> Vec<MenuRow> {
+        let has_sel = !self.buf.selected().is_empty();
+        let item = |label: &str, hint: &'static str, command: Command, enabled: bool| {
+            MenuRow::Item(Entry {
+                label: label.to_string(),
+                hint,
+                action: enabled.then_some(Msg::Do(command)),
+                checked: false,
+            })
+        };
+        vec![
+            item("Undo", "Ctrl+Z", Command::Undo, self.buf.can_undo()),
+            item("Redo", "Ctrl+Y", Command::Redo, self.buf.can_redo()),
+            MenuRow::Separator,
+            item("Cut", "Ctrl+X", Command::Cut, has_sel),
+            item("Copy", "Ctrl+C", Command::Copy, has_sel),
+            item("Paste", "Ctrl+V", Command::Paste, true),
+            item("Delete", "Del", Command::Delete, has_sel),
+            MenuRow::Separator,
+            item("Select All", "Ctrl+A", Command::SelectAll, true),
+        ]
+    }
+
+    fn dropdown(&self, rows: Vec<MenuRow>) -> Element<'_, Msg> {
         let skin = self.skin;
         let mut col = column![].spacing(1).padding(2);
-        for row in self.entries(menu) {
+        for row in rows {
             match row {
                 MenuRow::Separator => {
                     col = col.push(
@@ -1173,10 +1283,11 @@ impl App {
                     );
                 }
                 MenuRow::Item(entry) => {
+                    let enabled = entry.action.is_some();
                     let check = if entry.checked { "✓" } else { "" };
                     let content = row![
                         text(check).size(12).width(Length::Fixed(16.0)).color(skin.accent),
-                        text(entry.label).size(13).color(skin.text),
+                        text(entry.label).size(13).color(if enabled { skin.text } else { skin.dim }),
                         space::horizontal(),
                         text(entry.hint).size(11).color(skin.dim),
                     ]
@@ -1185,7 +1296,19 @@ impl App {
                     let mut btn = button(content)
                         .width(Length::Fill)
                         .padding([6, 8])
-                        .style(button_style(skin, false));
+                        .style(move |_: &Theme, status| {
+                            if enabled {
+                                flat_button(skin, false, status)
+                            } else {
+                                button::Style {
+                                    background: None,
+                                    text_color: skin.dim,
+                                    border: iced::border::rounded(6),
+                                    shadow: iced::Shadow::default(),
+                                    snap: true,
+                                }
+                            }
+                        });
                     if let Some(action) = entry.action {
                         btn = btn.on_press(action);
                     }
@@ -1477,6 +1600,18 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(Padding { top: MENU_TOP, right: 0.0, bottom: 0.0, left })
+                .align_x(alignment::Horizontal::Left)
+                .align_y(alignment::Vertical::Top);
+            layers.push(positioned.into());
+        }
+        if let Some(pos) = self.context {
+            let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill))
+                .on_press(Msg::ContextClose);
+            layers.push(backdrop.into());
+            let positioned = container(opaque(self.dropdown(self.context_entries())))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding { top: pos.y, left: pos.x, bottom: 0.0, right: 0.0 })
                 .align_x(alignment::Horizontal::Left)
                 .align_y(alignment::Vertical::Top);
             layers.push(positioned.into());
